@@ -3254,7 +3254,7 @@ svg {
           </div>
         </form>
 
-        <p class="composer-note">Демо-интерфейс · <button class="note-link" type="button" id="privacyNote">Модели не обучаются на ваших сообщениях</button> · <a href="terms.html">Условия</a></p>
+        <p class="composer-note">Nine AI · <button class="note-link" type="button" id="privacyNote">Модели не обучаются на ваших сообщениях</button> · <a href="terms.html">Условия</a></p>
       </div>
     </div>
   </main>
@@ -3310,6 +3310,297 @@ svg {
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script>(function () {
+  "use strict";
+
+  var FLAG_KEY = "nine.firebase.v1";
+  var PENDING_KEY = "nine.firebase.pending";
+  var USER_KEY = "nine.user.v1";
+  var SDK_VERSION = "10.12.5";
+  var APP_SDK = "https://www.gstatic.com/firebasejs/" + SDK_VERSION + "/firebase-app-compat.js";
+  var AUTH_SDK = "https://www.gstatic.com/firebasejs/" + SDK_VERSION + "/firebase-auth-compat.js";
+
+  var config = {
+    apiKey: "AIzaSyDZdfFptfrI9dt9CtXuE7coe1ETOVzZfQI",
+    authDomain: "nineai-b26c9.firebaseapp.com",
+    projectId: "nineai-b26c9",
+    storageBucket: "nineai-b26c9.firebasestorage.app",
+    messagingSenderId: "1013481150593",
+    appId: "1:1013481150593:web:53845d76f0259ea6f31580",
+    measurementId: "G-Y38M9BTH1V"
+  };
+
+  var state = {
+    app: null,
+    auth: null,
+    user: null,
+    loading: null
+  };
+  var sdkPromise = null;
+  var listeners = [];
+
+  function safeGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function safeSet(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch (error) {}
+  }
+
+  function safeRemove(key) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch (error) {}
+  }
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var script = document.createElement("script");
+      script.src = src;
+      script.async = false;
+      script.onload = function () {
+        resolve();
+      };
+      script.onerror = function () {
+        reject(new Error("Не удалось загрузить Firebase SDK"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  function loadSdk() {
+    if (window.firebase && window.firebase.auth) return Promise.resolve();
+    if (sdkPromise) return sdkPromise;
+
+    sdkPromise = loadScript(APP_SDK)
+      .then(function () {
+        if (window.firebase && window.firebase.auth) return;
+        return loadScript(AUTH_SDK);
+      })
+      .catch(function (error) {
+        sdkPromise = null;
+        throw error;
+      });
+
+    return sdkPromise;
+  }
+
+  function deriveName(email) {
+    var local = String(email || "").split("@")[0];
+    var words = local.replace(/[._-]+/g, " ").trim().split(/\s+/);
+    var name = words
+      .map(function (word) {
+        return word.charAt(0).toUpperCase() + word.slice(1);
+      })
+      .join(" ");
+    return name || "Пользователь Google";
+  }
+
+  function providerOf(user) {
+    var ids = (user.providerData || []).map(function (item) {
+      return item.providerId;
+    });
+    if (ids.indexOf("google.com") !== -1) return "google";
+    return "email";
+  }
+
+  function profileFrom(user, nameOverride) {
+    var previous = null;
+    try {
+      previous = JSON.parse(safeGet(USER_KEY) || "null");
+    } catch (error) {
+      previous = null;
+    }
+    return {
+      name: nameOverride || user.displayName || deriveName(user.email),
+      email: user.email || "",
+      uid: user.uid,
+      photo: user.photoURL || "",
+      provider: providerOf(user),
+      plan: (previous && previous.plan) || "Pro",
+      joined: (previous && previous.joined) || new Date().toISOString()
+    };
+  }
+
+  function saveProfile(user, nameOverride) {
+    var profile = profileFrom(user, nameOverride);
+    safeSet(USER_KEY, JSON.stringify(profile));
+    safeSet(FLAG_KEY, "1");
+    return profile;
+  }
+
+  function notify() {
+    listeners.forEach(function (listener) {
+      try {
+        listener(state.user);
+      } catch (error) {}
+    });
+  }
+
+  function handleUser(user) {
+    state.user = user;
+    if (user) saveProfile(user);
+    notify();
+  }
+
+  function load() {
+    if (state.auth) return Promise.resolve(state.auth);
+    if (state.loading) return state.loading;
+
+    state.loading = loadSdk()
+      .then(function () {
+        if (!window.firebase) throw new Error("Firebase SDK недоступен");
+        state.app = window.firebase.apps.length
+          ? window.firebase.app()
+          : window.firebase.initializeApp(config);
+        state.auth = window.firebase.auth();
+        return state.auth
+          .setPersistence(window.firebase.auth.Auth.Persistence.LOCAL)
+          .catch(function () {});
+      })
+      .then(function () {
+        state.auth.onAuthStateChanged(handleUser);
+        return state.auth;
+      })
+      .catch(function (error) {
+        state.loading = null;
+        throw error;
+      });
+
+    return state.loading;
+  }
+
+  function signIn() {
+    return load()
+      .then(function (auth) {
+        var provider = new window.firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+        safeSet(PENDING_KEY, "1");
+        return auth.signInWithRedirect(provider).catch(function (error) {
+          safeRemove(PENDING_KEY);
+          throw error;
+        });
+      });
+  }
+
+  function completeRedirect() {
+    return load()
+      .then(function (auth) {
+        return auth
+          .getRedirectResult()
+          .then(function (result) {
+            safeRemove(PENDING_KEY);
+            if (result && result.user) {
+              saveProfile(result.user);
+              return result.user;
+            }
+            return null;
+          })
+          .catch(function (error) {
+            safeRemove(PENDING_KEY);
+            throw error;
+          });
+      });
+  }
+
+  function signInEmail(email, password, remember) {
+    return load().then(function (auth) {
+      var persistence = remember === false
+        ? window.firebase.auth.Auth.Persistence.SESSION
+        : window.firebase.auth.Auth.Persistence.LOCAL;
+      return auth.setPersistence(persistence).catch(function () {}).then(function () {
+        return auth.signInWithEmailAndPassword(email, password).then(function (credential) {
+          saveProfile(credential.user);
+          return credential.user;
+        });
+      });
+    });
+  }
+
+  function createAccount(name, email, password) {
+    return load().then(function (auth) {
+      return auth.createUserWithEmailAndPassword(email, password).then(function (credential) {
+        var user = credential.user;
+        var update = name
+          ? user.updateProfile({ displayName: name }).catch(function () {})
+          : Promise.resolve();
+        return update.then(function () {
+          saveProfile(user, name);
+          return user;
+        });
+      });
+    });
+  }
+
+  function signOutUser() {
+    if (!state.auth) {
+      if (hasSessionHint()) {
+        return load()
+          .then(function () {
+            return signOutUser();
+          })
+          .catch(function () {
+            safeRemove(FLAG_KEY);
+            safeRemove(PENDING_KEY);
+          });
+      }
+      safeRemove(FLAG_KEY);
+      safeRemove(PENDING_KEY);
+      return Promise.resolve();
+    }
+
+    return state.auth.signOut().then(function () {
+      state.user = null;
+      safeRemove(FLAG_KEY);
+      safeRemove(PENDING_KEY);
+      notify();
+    });
+  }
+
+  function onChange(listener) {
+    listeners.push(listener);
+    if (state.user) {
+      try {
+        listener(state.user);
+      } catch (error) {}
+    }
+    return function () {
+      listeners = listeners.filter(function (item) {
+        return item !== listener;
+      });
+    };
+  }
+
+  function hasSessionHint() {
+    return safeGet(FLAG_KEY) === "1";
+  }
+
+  function hasRedirectPending() {
+    return safeGet(PENDING_KEY) === "1";
+  }
+
+  window.NineFirebase = {
+    load: load,
+    signIn: signIn,
+    signInEmail: signInEmail,
+    createAccount: createAccount,
+    completeRedirect: completeRedirect,
+    signOut: signOutUser,
+    onChange: onChange,
+    currentUser: function () {
+      return state.user;
+    },
+    hasSessionHint: hasSessionHint,
+    hasRedirectPending: hasRedirectPending,
+    saveProfile: saveProfile
+  };
+})();</script>
 <script>(function () {
   "use strict";
 
@@ -4213,10 +4504,12 @@ svg {
     var plan = (user && user.plan) || "Pro";
     var ini = initials(name);
 
+    var planLabel = user && user.provider === "google" ? "Google · тариф " + plan : "Тариф " + plan;
+
     $("#profileBtn").setAttribute("aria-label", "Профиль: " + name);
     $("#profileName").textContent = name;
     $("#profileAvatar").textContent = ini;
-    $("#profilePlan").textContent = "Тариф " + plan;
+    $("#profilePlan").textContent = planLabel;
     $("#profileMenuAvatar").textContent = ini;
     $("#profileMenuName").textContent = name;
     $("#profileMenuEmail").textContent = email;
@@ -4267,7 +4560,7 @@ svg {
     var hint = $("#trainingHint");
     if (hint) {
       hint.textContent = privacy.training
-        ? "Сейчас: обучение разрешено. В демо-режиме данные всё равно не покидают этот браузер."
+        ? "Сейчас: обучение разрешено. Переписка хранится только в этом браузере."
         : "Сейчас: модели не обучаются на ваших сообщениях. Переписка хранится только в этом браузере.";
     }
   }
@@ -4325,6 +4618,19 @@ svg {
   setSendMode("send");
   updateThemeSwitch();
   renderPrivacy();
+
+  if (window.NineFirebase && window.NineFirebase.hasSessionHint()) {
+    window.NineFirebase.load()
+      .then(function () {
+        window.NineFirebase.onChange(function (user) {
+          if (user) {
+            window.NineFirebase.saveProfile(user);
+            applyProfile();
+          }
+        });
+      })
+      .catch(function () {});
+  }
 
   // ---------- events ----------
 
@@ -4455,13 +4761,21 @@ svg {
   });
 
   $("#logoutBtn").addEventListener("click", function () {
-    try {
-      window.localStorage.removeItem(USER_KEY);
-    } catch (e) {}
-    toast("Вы вышли из аккаунта");
-    setTimeout(function () {
-      window.location.href = "login.html";
-    }, 420);
+    function finish() {
+      try {
+        window.localStorage.removeItem(USER_KEY);
+      } catch (e) {}
+      toast("Вы вышли из аккаунта");
+      setTimeout(function () {
+        window.location.href = "login.html";
+      }, 420);
+    }
+
+    if (window.NineFirebase && window.NineFirebase.hasSessionHint()) {
+      window.NineFirebase.signOut().then(finish).catch(finish);
+    } else {
+      finish();
+    }
   });
 
   document.addEventListener("click", function (e) {

@@ -1531,10 +1531,11 @@ svg {
 }
 
 .doc-hero h1 {
-  font-size: clamp(34px, 5vw, 56px);
-  line-height: 1.03;
+  font-size: clamp(30px, 5vw, 56px);
+  line-height: 1.05;
   letter-spacing: -0.045em;
   font-weight: 600;
+  overflow-wrap: break-word;
 }
 
 .doc-meta {
@@ -1914,7 +1915,7 @@ svg {
             </svg>
             Продолжить с Google
           </button>
-          <p class="google-note">Демо-вход: создаётся локальный аккаунт, без реального подключения к Google.</p>
+          <p class="google-note">Безопасный вход через Firebase Authentication, пароль Google не передаётся. Продолжая, вы принимаете <a class="link-quiet" href="terms.html">условия использования</a>.</p>
         </div>
 
         <div class="auth-divider">или по почте</div>
@@ -1945,7 +1946,7 @@ svg {
           </div>
 
           <button type="submit" class="btn btn-primary btn-block">Войти</button>
-          <p class="form-note">Продолжая, вы принимаете <a class="link-quiet" href="terms.html">условия использования</a>. Демо-режим: данные не отправляются на сервер.</p>
+          <p class="form-note">Вход защищён Firebase Authentication. Переписка хранится в этом браузере. <a class="link-quiet" href="terms.html">Условия</a></p>
         </form>
 
         <p class="auth-switch">Впервые здесь? <a class="link-accent" href="register.html">Создать аккаунт</a></p>
@@ -1954,6 +1955,297 @@ svg {
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>(function () {
+  "use strict";
+
+  var FLAG_KEY = "nine.firebase.v1";
+  var PENDING_KEY = "nine.firebase.pending";
+  var USER_KEY = "nine.user.v1";
+  var SDK_VERSION = "10.12.5";
+  var APP_SDK = "https://www.gstatic.com/firebasejs/" + SDK_VERSION + "/firebase-app-compat.js";
+  var AUTH_SDK = "https://www.gstatic.com/firebasejs/" + SDK_VERSION + "/firebase-auth-compat.js";
+
+  var config = {
+    apiKey: "AIzaSyDZdfFptfrI9dt9CtXuE7coe1ETOVzZfQI",
+    authDomain: "nineai-b26c9.firebaseapp.com",
+    projectId: "nineai-b26c9",
+    storageBucket: "nineai-b26c9.firebasestorage.app",
+    messagingSenderId: "1013481150593",
+    appId: "1:1013481150593:web:53845d76f0259ea6f31580",
+    measurementId: "G-Y38M9BTH1V"
+  };
+
+  var state = {
+    app: null,
+    auth: null,
+    user: null,
+    loading: null
+  };
+  var sdkPromise = null;
+  var listeners = [];
+
+  function safeGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function safeSet(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch (error) {}
+  }
+
+  function safeRemove(key) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch (error) {}
+  }
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var script = document.createElement("script");
+      script.src = src;
+      script.async = false;
+      script.onload = function () {
+        resolve();
+      };
+      script.onerror = function () {
+        reject(new Error("Не удалось загрузить Firebase SDK"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  function loadSdk() {
+    if (window.firebase && window.firebase.auth) return Promise.resolve();
+    if (sdkPromise) return sdkPromise;
+
+    sdkPromise = loadScript(APP_SDK)
+      .then(function () {
+        if (window.firebase && window.firebase.auth) return;
+        return loadScript(AUTH_SDK);
+      })
+      .catch(function (error) {
+        sdkPromise = null;
+        throw error;
+      });
+
+    return sdkPromise;
+  }
+
+  function deriveName(email) {
+    var local = String(email || "").split("@")[0];
+    var words = local.replace(/[._-]+/g, " ").trim().split(/\s+/);
+    var name = words
+      .map(function (word) {
+        return word.charAt(0).toUpperCase() + word.slice(1);
+      })
+      .join(" ");
+    return name || "Пользователь Google";
+  }
+
+  function providerOf(user) {
+    var ids = (user.providerData || []).map(function (item) {
+      return item.providerId;
+    });
+    if (ids.indexOf("google.com") !== -1) return "google";
+    return "email";
+  }
+
+  function profileFrom(user, nameOverride) {
+    var previous = null;
+    try {
+      previous = JSON.parse(safeGet(USER_KEY) || "null");
+    } catch (error) {
+      previous = null;
+    }
+    return {
+      name: nameOverride || user.displayName || deriveName(user.email),
+      email: user.email || "",
+      uid: user.uid,
+      photo: user.photoURL || "",
+      provider: providerOf(user),
+      plan: (previous && previous.plan) || "Pro",
+      joined: (previous && previous.joined) || new Date().toISOString()
+    };
+  }
+
+  function saveProfile(user, nameOverride) {
+    var profile = profileFrom(user, nameOverride);
+    safeSet(USER_KEY, JSON.stringify(profile));
+    safeSet(FLAG_KEY, "1");
+    return profile;
+  }
+
+  function notify() {
+    listeners.forEach(function (listener) {
+      try {
+        listener(state.user);
+      } catch (error) {}
+    });
+  }
+
+  function handleUser(user) {
+    state.user = user;
+    if (user) saveProfile(user);
+    notify();
+  }
+
+  function load() {
+    if (state.auth) return Promise.resolve(state.auth);
+    if (state.loading) return state.loading;
+
+    state.loading = loadSdk()
+      .then(function () {
+        if (!window.firebase) throw new Error("Firebase SDK недоступен");
+        state.app = window.firebase.apps.length
+          ? window.firebase.app()
+          : window.firebase.initializeApp(config);
+        state.auth = window.firebase.auth();
+        return state.auth
+          .setPersistence(window.firebase.auth.Auth.Persistence.LOCAL)
+          .catch(function () {});
+      })
+      .then(function () {
+        state.auth.onAuthStateChanged(handleUser);
+        return state.auth;
+      })
+      .catch(function (error) {
+        state.loading = null;
+        throw error;
+      });
+
+    return state.loading;
+  }
+
+  function signIn() {
+    return load()
+      .then(function (auth) {
+        var provider = new window.firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+        safeSet(PENDING_KEY, "1");
+        return auth.signInWithRedirect(provider).catch(function (error) {
+          safeRemove(PENDING_KEY);
+          throw error;
+        });
+      });
+  }
+
+  function completeRedirect() {
+    return load()
+      .then(function (auth) {
+        return auth
+          .getRedirectResult()
+          .then(function (result) {
+            safeRemove(PENDING_KEY);
+            if (result && result.user) {
+              saveProfile(result.user);
+              return result.user;
+            }
+            return null;
+          })
+          .catch(function (error) {
+            safeRemove(PENDING_KEY);
+            throw error;
+          });
+      });
+  }
+
+  function signInEmail(email, password, remember) {
+    return load().then(function (auth) {
+      var persistence = remember === false
+        ? window.firebase.auth.Auth.Persistence.SESSION
+        : window.firebase.auth.Auth.Persistence.LOCAL;
+      return auth.setPersistence(persistence).catch(function () {}).then(function () {
+        return auth.signInWithEmailAndPassword(email, password).then(function (credential) {
+          saveProfile(credential.user);
+          return credential.user;
+        });
+      });
+    });
+  }
+
+  function createAccount(name, email, password) {
+    return load().then(function (auth) {
+      return auth.createUserWithEmailAndPassword(email, password).then(function (credential) {
+        var user = credential.user;
+        var update = name
+          ? user.updateProfile({ displayName: name }).catch(function () {})
+          : Promise.resolve();
+        return update.then(function () {
+          saveProfile(user, name);
+          return user;
+        });
+      });
+    });
+  }
+
+  function signOutUser() {
+    if (!state.auth) {
+      if (hasSessionHint()) {
+        return load()
+          .then(function () {
+            return signOutUser();
+          })
+          .catch(function () {
+            safeRemove(FLAG_KEY);
+            safeRemove(PENDING_KEY);
+          });
+      }
+      safeRemove(FLAG_KEY);
+      safeRemove(PENDING_KEY);
+      return Promise.resolve();
+    }
+
+    return state.auth.signOut().then(function () {
+      state.user = null;
+      safeRemove(FLAG_KEY);
+      safeRemove(PENDING_KEY);
+      notify();
+    });
+  }
+
+  function onChange(listener) {
+    listeners.push(listener);
+    if (state.user) {
+      try {
+        listener(state.user);
+      } catch (error) {}
+    }
+    return function () {
+      listeners = listeners.filter(function (item) {
+        return item !== listener;
+      });
+    };
+  }
+
+  function hasSessionHint() {
+    return safeGet(FLAG_KEY) === "1";
+  }
+
+  function hasRedirectPending() {
+    return safeGet(PENDING_KEY) === "1";
+  }
+
+  window.NineFirebase = {
+    load: load,
+    signIn: signIn,
+    signInEmail: signInEmail,
+    createAccount: createAccount,
+    completeRedirect: completeRedirect,
+    signOut: signOutUser,
+    onChange: onChange,
+    currentUser: function () {
+      return state.user;
+    },
+    hasSessionHint: hasSessionHint,
+    hasRedirectPending: hasRedirectPending,
+    saveProfile: saveProfile
+  };
+})();</script>
   <script>(function () {
   "use strict";
 
@@ -1970,7 +2262,7 @@ svg {
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () {
       toastEl.classList.remove("is-visible");
-    }, 2600);
+    }, 3000);
   }
 
   function safeGet(key) {
@@ -2001,105 +2293,6 @@ svg {
       return null;
     }
   }
-
-  function deriveName(email) {
-    var local = String(email).split("@")[0];
-    var words = local.replace(/[._-]+/g, " ").trim().split(/\s+/);
-    var name = words
-      .map(function (word) {
-        return word.charAt(0).toUpperCase() + word.slice(1);
-      })
-      .join(" ");
-    return name || "Гость Nine";
-  }
-
-  function saveUser(name, email, provider) {
-    var previous = readUser();
-    var user = {
-      name: name,
-      email: email,
-      plan: (previous && previous.plan) || "Pro",
-      provider: provider || (previous && previous.provider) || "email",
-      joined: (previous && previous.joined) || new Date().toISOString()
-    };
-    safeSet(USER_KEY, JSON.stringify(user));
-    return user;
-  }
-
-  var googleScrim = null;
-  var lastFocused = null;
-
-  function closeGoogleModal() {
-    if (!googleScrim) return;
-    googleScrim.remove();
-    googleScrim = null;
-    document.body.style.overflow = "";
-    document.removeEventListener("keydown", onGoogleKeydown);
-    if (lastFocused && lastFocused.focus) lastFocused.focus();
-  }
-
-  function onGoogleKeydown(event) {
-    if (event.key === "Escape") closeGoogleModal();
-  }
-
-  function openGoogleModal() {
-    if (googleScrim) return;
-    lastFocused = document.activeElement;
-
-    var scrim = document.createElement("div");
-    scrim.className = "modal-scrim";
-    scrim.innerHTML =
-      '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="googleTitle">' +
-        '<div class="modal-head">' +
-          '<div>' +
-            '<h2 id="googleTitle">Демо-вход через Google</h2>' +
-            '<p>Настоящий Google OAuth здесь не подключён. Выберите демо-аккаунт — он сохранится только в этом браузере.</p>' +
-          '</div>' +
-          '<button class="modal-close" type="button" data-google-close aria-label="Закрыть">' +
-            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>' +
-          '</button>' +
-        '</div>' +
-        '<div class="google-panel">' +
-          '<p>Аккаунт для демонстрации:</p>' +
-          '<button class="google-account" type="button" data-google-account>' +
-            '<span class="avatar">АК</span>' +
-            '<span><span class="google-account-name">Анна Ковалёва</span><span class="google-account-mail">anna.k@gmail.com</span></span>' +
-          '</button>' +
-        '</div>' +
-        '<p class="settings-hint" style="margin-top:16px">Это локальная имитация входа. Она не связана с Google и не передаёт данные за пределы устройства.</p>' +
-        '<div class="modal-actions">' +
-          '<a class="btn btn-ghost" href="terms.html">Условия</a>' +
-          '<button class="btn btn-primary" type="button" data-google-close>Отмена</button>' +
-        '</div>' +
-      '</div>';
-
-    document.body.appendChild(scrim);
-    document.body.style.overflow = "hidden";
-    googleScrim = scrim;
-
-    var closeButton = scrim.querySelector(".modal-close");
-    if (closeButton) closeButton.focus();
-    document.addEventListener("keydown", onGoogleKeydown);
-
-    scrim.addEventListener("click", function (event) {
-      if (event.target === scrim || event.target.closest("[data-google-close]")) {
-        closeGoogleModal();
-        return;
-      }
-      if (event.target.closest("[data-google-account]")) {
-        saveUser("Анна Ковалёва", "anna.k@gmail.com", "google");
-        toast("Вход через Google выполнен (демо)");
-        closeGoogleModal();
-        setTimeout(function () {
-          window.location.href = "chat.html";
-        }, 450);
-      }
-    });
-  }
-
-  Array.prototype.forEach.call(document.querySelectorAll("[data-google]"), function (button) {
-    button.addEventListener("click", openGoogleModal);
-  });
 
   function setFieldError(input, errorEl, message) {
     if (!input || !errorEl) return;
@@ -2156,6 +2349,123 @@ svg {
     });
   });
 
+  function redirectToChat() {
+    window.location.href = "chat.html";
+  }
+
+  function googleErrorMessage(code) {
+    var messages = {
+      "auth/popup-closed-by-user": "Вход через Google отменён.",
+      "auth/cancelled-popup-request": "Вход через Google отменён.",
+      "auth/unauthorized-domain": "Домен не добавлен в Firebase: Authentication → Settings → Authorized domains.",
+      "auth/operation-not-allowed": "Google-вход не включён в Firebase Authentication.",
+      "auth/configuration-not-found": "Firebase Authentication ещё не настроен.",
+      "auth/network-request-failed": "Нет связи с Firebase. Проверьте интернет и попробуйте снова.",
+      "auth/internal-error": "Google вернул ошибку. Попробуйте ещё раз.",
+      "auth/popup-blocked": "Браузер заблокировал окно Google. Разрешите всплывающие окна."
+    };
+    return messages[code] || "Не удалось войти через Google. Попробуйте ещё раз.";
+  }
+
+  function setGoogleLoading(button, loading) {
+    if (loading) {
+      button.dataset.originalHtml = button.innerHTML;
+      button.disabled = true;
+      button.textContent = "Подключаем Google…";
+    } else {
+      button.disabled = false;
+      if (button.dataset.originalHtml) {
+        button.innerHTML = button.dataset.originalHtml;
+        delete button.dataset.originalHtml;
+      }
+    }
+  }
+
+  var googleButtons = document.querySelectorAll("[data-google]");
+  Array.prototype.forEach.call(googleButtons, function (button) {
+    button.addEventListener("click", function () {
+      if (!window.NineFirebase) {
+        toast("Не удалось загрузить Firebase. Проверьте соединение и обновите страницу.");
+        return;
+      }
+      if (button.disabled) return;
+      setGoogleLoading(button, true);
+
+      window.NineFirebase.signIn()
+        .then(function (user) {
+          if (user) {
+            toast("Вход через Google выполнен");
+            setTimeout(redirectToChat, 350);
+          }
+        })
+        .catch(function (error) {
+          toast(googleErrorMessage(error && error.code));
+        })
+        .finally(function () {
+          setGoogleLoading(button, false);
+        });
+    });
+  });
+
+  if (window.NineFirebase && window.NineFirebase.hasRedirectPending()) {
+    window.NineFirebase.completeRedirect()
+      .then(function (user) {
+        if (user) {
+          toast("Вход через Google выполнен");
+          setTimeout(redirectToChat, 350);
+        }
+      })
+      .catch(function (error) {
+        toast(googleErrorMessage(error && error.code));
+      });
+  }
+
+  function firebaseAuthMessage(code) {
+    var messages = {
+      "auth/invalid-email": "Проверьте адрес почты.",
+      "auth/email-already-in-use": "Эта почта уже зарегистрирована. Войдите.",
+      "auth/weak-password": "Пароль слишком короткий — минимум 6 символов.",
+      "auth/user-not-found": "Неверная почта или пароль.",
+      "auth/wrong-password": "Неверная почта или пароль.",
+      "auth/invalid-credential": "Неверная почта или пароль.",
+      "auth/user-disabled": "Этот аккаунт заблокирован.",
+      "auth/operation-not-allowed": "Email/Password не включён в Firebase Authentication.",
+      "auth/too-many-requests": "Слишком много попыток. Попробуйте позже.",
+      "auth/network-request-failed": "Нет связи с Firebase. Проверьте интернет."
+    };
+    return messages[code] || "Не удалось выполнить действие. Попробуйте ещё раз.";
+  }
+
+  function showEmailAuthError(error, emailField, emailError, passwordField, passwordError) {
+    var code = error && error.code;
+    if (code === "auth/invalid-email" || code === "auth/email-already-in-use") {
+      setFieldError(emailField, emailError, firebaseAuthMessage(code));
+      emailField.focus();
+      return;
+    }
+    if (code === "auth/weak-password" || code === "auth/user-not-found" || code === "auth/wrong-password" || code === "auth/invalid-credential") {
+      setFieldError(passwordField, passwordError, firebaseAuthMessage(code));
+      passwordField.focus();
+      return;
+    }
+    toast(firebaseAuthMessage(code));
+  }
+
+  function setSubmitting(button, busy, label) {
+    if (!button) return;
+    if (busy) {
+      button.dataset.originalText = button.textContent;
+      button.disabled = true;
+      button.textContent = label;
+    } else {
+      button.disabled = false;
+      if (button.dataset.originalText) {
+        button.textContent = button.dataset.originalText;
+        delete button.dataset.originalText;
+      }
+    }
+  }
+
   var loginForm = document.getElementById("loginForm");
 
   if (loginForm) {
@@ -2163,6 +2473,8 @@ svg {
     var loginPassword = document.getElementById("password");
     var loginEmailError = document.getElementById("emailError");
     var loginPasswordError = document.getElementById("passwordError");
+    var loginSubmit = loginForm.querySelector('button[type="submit"]');
+    var loginRemember = document.getElementById("remember");
     var existing = readUser();
 
     if (existing && existing.email) {
@@ -2199,19 +2511,23 @@ svg {
         return;
       }
 
-      var user = readUser();
-      if (user && user.email === email && user.name) {
-        saveUser(user.name, email);
-        toast("С возвращением, " + user.name.split(" ")[0]);
-      } else {
-        var name = deriveName(email);
-        saveUser(name, email);
-        toast("Вход выполнен");
+      if (!window.NineFirebase) {
+        toast("Не удалось загрузить Firebase. Проверьте соединение.");
+        return;
       }
 
-      setTimeout(function () {
-        window.location.href = "chat.html";
-      }, 420);
+      setSubmitting(loginSubmit, true, "Входим…");
+      window.NineFirebase.signInEmail(email, password, !loginRemember || loginRemember.checked)
+        .then(function () {
+          toast("Вход выполнен");
+          setTimeout(redirectToChat, 350);
+        })
+        .catch(function (error) {
+          showEmailAuthError(error, loginEmail, loginEmailError, loginPassword, loginPasswordError);
+        })
+        .finally(function () {
+          setSubmitting(loginSubmit, false);
+        });
     });
   }
 
@@ -2226,6 +2542,7 @@ svg {
     var regEmailError = document.getElementById("emailError");
     var regPasswordError = document.getElementById("passwordError");
     var consentError = document.getElementById("consentError");
+    var registerSubmit = registerForm.querySelector('button[type="submit"]');
 
     nameInput.addEventListener("input", function () {
       setFieldError(nameInput, nameError, "");
@@ -2260,8 +2577,8 @@ svg {
         valid = false;
       }
 
-      if (password.length < 8) {
-        setFieldError(regPassword, regPasswordError, "Минимум 8 символов");
+      if (password.length < 6) {
+        setFieldError(regPassword, regPasswordError, "Минимум 6 символов");
         valid = false;
       }
 
@@ -2276,11 +2593,23 @@ svg {
         return;
       }
 
-      saveUser(name, email);
-      toast("Аккаунт создан");
-      setTimeout(function () {
-        window.location.href = "chat.html";
-      }, 480);
+      if (!window.NineFirebase) {
+        toast("Не удалось загрузить Firebase. Проверьте соединение.");
+        return;
+      }
+
+      setSubmitting(registerSubmit, true, "Создаём…");
+      window.NineFirebase.createAccount(name, email, password)
+        .then(function () {
+          toast("Аккаунт создан");
+          setTimeout(redirectToChat, 400);
+        })
+        .catch(function (error) {
+          showEmailAuthError(error, regEmail, regEmailError, regPassword, regPasswordError);
+        })
+        .finally(function () {
+          setSubmitting(registerSubmit, false);
+        });
     });
   }
 })();</script>
