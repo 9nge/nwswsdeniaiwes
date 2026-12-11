@@ -22,7 +22,7 @@ export const MODELS = [
     systemPrompt: "Ты — экспертный ассистент NineAI. Отвечай подробно и структурированно, используй markdown, списки и примеры."
   },
   {
-    id: "claude-haiku-5-5,
+    id: "claude-haiku-5-5",
     name: "NineAI Coder",
     description: "Модель для программирования",
     systemPrompt: "Ты — senior-разработчик. Отвечай кодом с пояснениями, следуй лучшим практикам, указывай на подводные камни."
