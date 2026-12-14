@@ -31,5 +31,5 @@ export const MODELS = [
 
 export const API_CONFIG = {
   baseUrl: "https://espubl.spoofvpn.online/sl-f47fa36161/v1",
-  apiKey: "ck_a953916db0669c12f49e73194e59755eb5a56f1b5479c0a396975484a913ebc0"
+  apiKey: "ck_eaaf8802bf2d125cfe20c3e4e67bab3c9e01de64e0026441e786e3dbb5f01a90"
 };
